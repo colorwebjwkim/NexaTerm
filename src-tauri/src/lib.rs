@@ -2,6 +2,7 @@ mod backup;
 mod commands;
 mod exit_confirmation;
 mod file_commands;
+mod ftp;
 mod models;
 mod secrets;
 mod sftp;

@@ -1,4 +1,4 @@
-use crate::ssh::Runtime;
+use crate::{ftp, ssh::Runtime};
 use russh_sftp::{
     client::SftpSession,
     protocol::{FileAttributes, OpenFlags},
@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Serialize)]
@@ -127,14 +127,155 @@ fn child(base: &str, name: &str) -> String {
         format!("{}/{name}", base.trim_end_matches('/'))
     }
 }
-fn remote_path(path: &str) -> Result<(), String> {
+pub fn remote_path(path: &str) -> Result<(), String> {
     if path.len() > 4096
-        || path.contains(['\0', '\\', '\u{fffd}'])
+        || path.contains(['\\', '\u{fffd}'])
+        || path.chars().any(char::is_control)
         || path.split('/').any(|s| s == "..")
     {
         Err("원격 경로 오류".into())
     } else {
         Ok(())
+    }
+}
+
+pub enum RemoteSession {
+    Sftp(Arc<SftpSession>),
+    Ftp(Arc<ftp::Session>),
+}
+
+impl RemoteSession {
+    async fn canonicalize(&self, path: &str) -> Result<String, String> {
+        match self {
+            Self::Sftp(s) => s
+                .canonicalize(path)
+                .await
+                .map_err(|_| message("원격 폴더 확인 실패")),
+            Self::Ftp(s) => s.canonicalize(path).await,
+        }
+    }
+
+    async fn entries(&self, path: &str) -> Result<Vec<Entry>, String> {
+        match self {
+            Self::Sftp(s) => {
+                let mut entries = Vec::new();
+                for item in s
+                    .read_dir(path)
+                    .await
+                    .map_err(|_| message("원격 목록 실패"))?
+                {
+                    if entries.len() >= 10_000 {
+                        return Err("폴더 항목은 최대 10,000개까지 표시합니다".into());
+                    }
+                    let name = item.file_name();
+                    let meta = item.metadata();
+                    entries.push(Entry {
+                        directory: meta.is_dir() && !meta.is_symlink(),
+                        blocked: meta.is_symlink()
+                            || safe_name(&name).is_err()
+                            || (!meta.is_dir() && !meta.is_regular()),
+                        name,
+                        size: meta.len(),
+                        modified: meta.mtime.unwrap_or(0) as u64,
+                        mode: meta.permissions,
+                    });
+                }
+                Ok(entries)
+            }
+            Self::Ftp(s) => Ok(s
+                .list(path)
+                .await?
+                .into_iter()
+                .map(|entry| Entry {
+                    name: entry.name().into(),
+                    directory: entry.is_directory(),
+                    blocked: entry.is_symlink() || safe_name(entry.name()).is_err(),
+                    size: entry.size() as u64,
+                    modified: seconds(Ok(entry.modified())),
+                    mode: None,
+                })
+                .collect()),
+        }
+    }
+
+    pub async fn metadata(&self, path: &str) -> Result<Option<FileAttributes>, String> {
+        match self {
+            Self::Sftp(s) => match s.symlink_metadata(path).await {
+                Ok(m) => Ok(Some(m)),
+                Err(russh_sftp::client::error::Error::Status(status))
+                    if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+                {
+                    Ok(None)
+                }
+                Err(_) => Err(message("원격 대상 확인 실패")),
+            },
+            Self::Ftp(s) => {
+                let (parent, name) = path.rsplit_once('/').ok_or("FTP 절대 경로가 필요합니다")?;
+                let parent = if parent.is_empty() { "/" } else { parent };
+                Ok(s.metadata(parent, name).await?.map(|entry| {
+                    let mut meta = FileAttributes {
+                        size: Some(entry.size() as u64),
+                        mtime: u32::try_from(seconds(Ok(entry.modified()))).ok(),
+                        ..Default::default()
+                    };
+                    if entry.is_directory() {
+                        meta.set_dir(true);
+                    } else if entry.is_symlink() {
+                        meta.set_symlink(true);
+                    } else if entry.is_file() {
+                        meta.set_regular(true);
+                    }
+                    meta
+                }))
+            }
+        }
+    }
+
+    pub async fn create_dir(&self, path: &str) -> Result<(), String> {
+        let error = "원격 폴더 생성 실패";
+        match self {
+            Self::Sftp(s) => s.create_dir(path).await.map_err(|_| message(error)),
+            Self::Ftp(s) => {
+                s.request(async |ftp| ftp.mkdir(path).await.map_err(|_| message(error)))
+                    .await
+            }
+        }
+    }
+
+    pub async fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        let error = "원격 이름 변경 실패";
+        match self {
+            Self::Sftp(s) => s.rename(from, to).await.map_err(|_| message(error)),
+            Self::Ftp(s) => {
+                if self.metadata(to).await?.is_some() {
+                    return Err("대상 이름이 이미 있습니다".into());
+                }
+                s.request(async |ftp| ftp.rename(from, to).await.map_err(|_| message(error)))
+                    .await
+            }
+        }
+    }
+
+    pub async fn remove_file(&self, path: &str) -> Result<(), String> {
+        let error = "원격 파일 삭제 실패";
+        match self {
+            Self::Sftp(s) => s.remove_file(path).await.map_err(|_| message(error)),
+            Self::Ftp(s) => {
+                s.request(async |ftp| ftp.rm(path).await.map_err(|_| message(error)))
+                    .await
+            }
+        }
+    }
+
+    pub async fn remove_dir(&self, path: &str) -> Result<(), String> {
+        let error = "원격 폴더 삭제 실패: 폴더는 비어 있어야 합니다";
+        match self {
+            Self::Sftp(s) => s.remove_dir(path).await.map_err(|_| message(error)),
+            Self::Ftp(s) => {
+                s.request(async |ftp| ftp.rmdir(path).await.map_err(|_| message(error)))
+                    .await
+            }
+        }
     }
 }
 fn reparse(metadata: &std::fs::Metadata) -> bool {
@@ -247,7 +388,19 @@ impl FileManager {
             entries,
         })
     }
-    pub async fn session(&self, runtime: &Runtime, id: &str) -> Result<Arc<SftpSession>, String> {
+    pub async fn session(&self, runtime: &Runtime, id: &str) -> Result<RemoteSession, String> {
+        if let Some(ftp) = runtime.ftp(id) {
+            return Ok(RemoteSession::Ftp(ftp));
+        }
+        self.sftp_session(runtime, id)
+            .await
+            .map(RemoteSession::Sftp)
+    }
+    pub async fn sftp_session(
+        &self,
+        runtime: &Runtime,
+        id: &str,
+    ) -> Result<Arc<SftpSession>, String> {
         let ssh = runtime.handle(id)?;
         let mut sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get(id) {
@@ -302,31 +455,9 @@ impl FileManager {
         let s = self.session(runtime, id).await?;
         let path = s
             .canonicalize(if path.is_empty() { "." } else { path })
-            .await
-            .map_err(|_| message("원격 경로 열기 실패"))?;
+            .await?;
         remote_path(&path)?;
-        let mut entries = vec![];
-        for item in s
-            .read_dir(&path)
-            .await
-            .map_err(|_| message("원격 목록 실패"))?
-        {
-            if entries.len() >= 10000 {
-                return Err("폴더 항목은 최대 10,000개까지 표시합니다".into());
-            }
-            let name = item.file_name();
-            let meta = item.metadata();
-            entries.push(Entry {
-                name: name.clone(),
-                directory: meta.is_dir() && !meta.is_symlink(),
-                blocked: meta.is_symlink()
-                    || safe_name(&name).is_err()
-                    || (!meta.is_dir() && !meta.is_regular()),
-                size: meta.len(),
-                modified: meta.mtime.unwrap_or(0) as u64,
-                mode: meta.permissions,
-            });
-        }
+        let mut entries = s.entries(&path).await?;
         sort_entries(&mut entries);
         Ok(Listing { path, entries })
     }
@@ -418,7 +549,9 @@ impl FileManager {
         relative(&spec.local_dir)?;
         remote_path(&spec.remote_dir)?;
         self.local(&spec.local_root, &spec.local_dir, false)?;
-        runtime.handle(&spec.connection_id)?;
+        if runtime.ftp(&spec.connection_id).is_none() {
+            runtime.handle(&spec.connection_id)?;
+        }
         if runtime
             .sessions
             .lock()
@@ -562,14 +695,19 @@ impl FileManager {
         cancel: &CancellationToken,
     ) -> Result<(), String> {
         let s = self.session(runtime, &spec.connection_id).await?;
+        let _ftp_transfer = match &s {
+            RemoteSession::Ftp(ftp) => Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("전송 취소".into()),
+                guard = ftp.lock_transfer() => guard,
+            }),
+            RemoteSession::Sftp(_) => None,
+        };
         self.edit(id, |j| {
             j.status = "scanning".into();
             j.message = "폴더/파일 확인 중".into();
         });
-        let remote = s
-            .canonicalize(&spec.remote_dir)
-            .await
-            .map_err(|_| message("원격 폴더 확인 실패"))?;
+        let remote = s.canonicalize(&spec.remote_dir).await?;
         remote_path(&remote)?;
         let mut pending = spec
             .names
@@ -596,9 +734,9 @@ impl FileManager {
                 (meta.is_dir(), meta.len())
             } else {
                 let meta = s
-                    .symlink_metadata(&remote)
-                    .await
-                    .map_err(|_| message("다운로드 원본 확인 실패"))?;
+                    .metadata(&remote)
+                    .await?
+                    .ok_or("다운로드 원본을 찾을 수 없습니다")?;
                 if meta.is_symlink() || (!meta.is_dir() && !meta.is_regular()) {
                     return Err("링크/특수 파일은 전송하지 않습니다".into());
                 }
@@ -612,10 +750,10 @@ impl FileManager {
                         .map(|e| e.name)
                         .collect::<Vec<_>>()
                 } else {
-                    s.read_dir(&remote)
-                        .await
-                        .map_err(|_| message("원격 하위 폴더 읽기 실패"))?
-                        .map(|e| e.file_name())
+                    s.entries(&remote)
+                        .await?
+                        .into_iter()
+                        .map(|e| e.name)
                         .collect()
                 };
                 for name in names {
@@ -639,7 +777,7 @@ impl FileManager {
             }
             if directory {
                 if spec.direction == "upload" {
-                    match remote_meta(&s, &remote).await? {
+                    match s.metadata(&remote).await? {
                         Some(meta) if meta.is_dir() && !meta.is_symlink() => {}
                         Some(_) => return Err("원격 대상 폴더와 파일이 충돌합니다".into()),
                         None => s
@@ -687,7 +825,7 @@ impl FileManager {
     #[allow(clippy::too_many_arguments)]
     async fn upload(
         &self,
-        s: &SftpSession,
+        s: &RemoteSession,
         id: &str,
         spec: &TransferSpec,
         local: &str,
@@ -696,7 +834,7 @@ impl FileManager {
         cancel: &CancellationToken,
         started: Instant,
     ) -> Result<bool, String> {
-        let existing = remote_meta(s, remote).await?;
+        let existing = s.metadata(remote).await?;
         if existing
             .as_ref()
             .is_some_and(|m| !m.is_regular() || m.is_symlink())
@@ -721,47 +859,76 @@ impl FileManager {
         let mut input = tokio::fs::File::open(&path)
             .await
             .map_err(|_| message("업로드 파일 열기 실패"))?;
-        let mut output = s
-            .open_with_flags(
-                &temp,
-                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-            )
-            .await
-            .map_err(|_| message("임시 업로드 파일 생성 실패"))?;
+        let mut cleanup = matches!(s, RemoteSession::Ftp(_));
         let result = async {
-            let mut buffer = vec![0u8; 131072];
-            let mut transferred = 0;
-            loop {
-                let count = tokio::select! {
-                    _ = cancel.cancelled() => return Err("전송 취소".into()),
-                    count = input.read(&mut buffer) => count.map_err(|_| message("로컬 파일 읽기 실패"))?
-                };
-                if count == 0 { break; }
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err("전송 취소".into()),
-                    result = output.write_all(&buffer[..count]) => result.map_err(|_| message("업로드 쓰기 실패"))?
+            let progress = |count| self.progress(id, count, started);
+            let transferred = match s {
+                RemoteSession::Sftp(s) => {
+                    let mut output = s
+                        .open_with_flags(
+                            &temp,
+                            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                        )
+                        .await
+                        .map_err(|_| message("임시 업로드 파일 생성 실패"))?;
+                    cleanup = true;
+                    let result = copy_contents(&mut input, &mut output, cancel, progress).await;
+                    let shutdown = output
+                        .shutdown()
+                        .await
+                        .map_err(|_| message("업로드 완료 확인 실패"));
+                    let transferred = result?;
+                    shutdown?;
+                    transferred
                 }
-                transferred += count as u64;
-                self.progress(id,count as u64,started);
+                RemoteSession::Ftp(s) => {
+                    s.with_stream(async |stream| {
+                        let mut output = transfer_io(cancel, stream.put_with_stream(&temp)).await?;
+                        let transferred =
+                            copy_contents(&mut input, &mut output, cancel, progress).await?;
+                        transfer_io(cancel, output.finish()).await?;
+                        Ok(transferred)
+                    })
+                    .await?
+                }
+            };
+            if transferred != size {
+                return Err("전송 중 원본 크기가 변경되었습니다".into());
             }
-            output.shutdown().await.map_err(|_| message("업로드 완료 확인 실패"))?;
-            if transferred != size { return Err("전송 중 원본 크기가 변경되었습니다".into()); }
-            if cancel.is_cancelled() { return Err("전송 취소".into()); }
+            if cancel.is_cancelled() {
+                return Err("전송 취소".into());
+            }
             if choice == "overwrite" {
-                let current = remote_meta(s,&target).await?;
-                if current.as_ref().map(|m|(m.size,m.mtime,m.permissions)) != existing.as_ref().map(|m|(m.size,m.mtime,m.permissions)) { return Err("전송 중 원격 대상이 변경되었습니다".into()); }
-                let rollback = format!("{parent}/.nexaterm-{}.previous",uuid::Uuid::new_v4());
-                s.rename(&target,&rollback).await.map_err(|_|message("기존 원격 파일 보관 실패"))?;
-                if s.rename(&temp,&target).await.is_err() {
-                    let recovered = s.rename(&rollback,&target).await.is_ok();
-                    return Err(if recovered { "업로드 교체 실패: 기존 파일 복구됨".into() } else { format!("교체/복구 실패. 기존 파일 보관 위치: {rollback}") });
+                let current = s.metadata(&target).await?;
+                if current.as_ref().map(|m| (m.size, m.mtime, m.permissions))
+                    != existing.as_ref().map(|m| (m.size, m.mtime, m.permissions))
+                {
+                    return Err("전송 중 원격 대상이 변경되었습니다".into());
                 }
-                if s.remove_file(&rollback).await.is_err() { self.edit(id,|j|j.message=format!("이전 파일 보관본: {rollback}")); }
-            } else { s.rename(&temp,&target).await.map_err(|_|message("업로드 파일 확정 실패 (대상 충돌 가능)"))?; }
+                let rollback = format!("{parent}/.nexaterm-{}.previous", uuid::Uuid::new_v4());
+                s.rename(&target, &rollback)
+                    .await
+                    .map_err(|_| message("기존 원격 파일 보관 실패"))?;
+                if s.rename(&temp, &target).await.is_err() {
+                    let recovered = s.rename(&rollback, &target).await.is_ok();
+                    return Err(if recovered {
+                        "업로드 교체 실패: 기존 파일 복구됨".into()
+                    } else {
+                        format!("교체/복구 실패. 기존 파일 보관 위치: {rollback}")
+                    });
+                }
+                if s.remove_file(&rollback).await.is_err() {
+                    self.edit(id, |j| j.message = format!("이전 파일 보관본: {rollback}"));
+                }
+            } else {
+                s.rename(&temp, &target)
+                    .await
+                    .map_err(|_| message("업로드 파일 확정 실패 (대상 충돌 가능)"))?;
+            }
             Ok(true)
-        }.await;
-        let _ = output.shutdown().await;
-        if result.is_err() {
+        }
+        .await;
+        if cleanup && result.is_err() {
             let _ = s.remove_file(&temp).await;
         }
         result
@@ -769,7 +936,7 @@ impl FileManager {
     #[allow(clippy::too_many_arguments)]
     async fn download(
         &self,
-        s: &SftpSession,
+        s: &RemoteSession,
         id: &str,
         spec: &TransferSpec,
         local: &str,
@@ -802,24 +969,26 @@ impl FileManager {
             .map_err(|_| message("임시 다운로드 파일 생성 실패"))?;
         let mut output =
             tokio::fs::File::from_std(temp.as_file().try_clone().map_err(|_| "임시 파일 오류")?);
-        let mut input = s
-            .open(remote)
-            .await
-            .map_err(|_| message("원격 파일 열기 실패"))?;
-        let mut buffer = vec![0u8; 131072];
-        let mut transferred = 0;
-        loop {
-            let count = tokio::select! {_=cancel.cancelled()=>return Err("전송 취소".into()),count=input.read(&mut buffer)=>count.map_err(|_|message("다운로드 읽기 실패"))?};
-            if count == 0 {
-                break;
+        let progress = |count| self.progress(id, count, started);
+        let transferred = match s {
+            RemoteSession::Sftp(s) => {
+                let mut input = s
+                    .open(remote)
+                    .await
+                    .map_err(|_| message("원격 파일 열기 실패"))?;
+                copy_contents(&mut input, &mut output, cancel, progress).await?
             }
-            output
-                .write_all(&buffer[..count])
-                .await
-                .map_err(|_| message("로컬 파일 쓰기 실패"))?;
-            transferred += count as u64;
-            self.progress(id, count as u64, started);
-        }
+            RemoteSession::Ftp(s) => {
+                s.with_stream(async |stream| {
+                    let mut input = transfer_io(cancel, stream.retr_as_stream(remote)).await?;
+                    let transferred =
+                        copy_contents(&mut input, &mut output, cancel, progress).await?;
+                    transfer_io(cancel, input.finish()).await?;
+                    Ok(transferred)
+                })
+                .await?
+            }
+        };
         output
             .sync_all()
             .await
@@ -855,21 +1024,43 @@ fn sort_entries(entries: &mut [Entry]) {
             .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 }
-async fn remote_meta(s: &SftpSession, path: &str) -> Result<Option<FileAttributes>, String> {
-    match s.symlink_metadata(path).await {
-        Ok(m) => Ok(Some(m)),
-        Err(russh_sftp::client::error::Error::Status(status))
-            if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
-        {
-            Ok(None)
+async fn copy_contents(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    cancel: &CancellationToken,
+    progress: impl Fn(u64),
+) -> Result<u64, String> {
+    let mut buffer = vec![0u8; 131072];
+    let mut transferred = 0;
+    loop {
+        let count = transfer_io(cancel, input.read(&mut buffer)).await?;
+        if count == 0 {
+            return Ok(transferred);
         }
-        Err(_) => Err(message("원격 대상 확인 실패")),
+        transfer_io(cancel, output.write_all(&buffer[..count])).await?;
+        transferred += count as u64;
+        progress(count as u64);
     }
 }
-async fn unique_remote(s: &SftpSession, path: &str) -> Result<String, String> {
+
+async fn transfer_io<T, E>(
+    cancel: &CancellationToken,
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("전송 취소".into()),
+        result = tokio::time::timeout(ftp::IO_TIMEOUT, operation) => {
+            result.map_err(|_| "파일 전송 응답 시간 초과")?
+                .map_err(|_| message("파일 전송 실패"))
+        }
+    }
+}
+
+async fn unique_remote(s: &RemoteSession, path: &str) -> Result<String, String> {
     for index in 1..=1000 {
         let candidate = format!("{path} ({index})");
-        if remote_meta(s, &candidate).await?.is_none() {
+        if s.metadata(&candidate).await?.is_none() {
             return Ok(candidate);
         }
     }

@@ -74,7 +74,7 @@ export async function exerciseLayout(page, terminal, panel, windowChanges) {
   const local = panel.getByRole('region', { name: '로컬 파일', exact: true })
   await local
     .getByRole('button', { name: '▸ last-folder', exact: true })
-    .click()
+    .dblclick()
   await expect(local.getByLabel('로컬 상대 경로', { exact: true })).toHaveValue(
     'last-folder',
   )
@@ -98,7 +98,7 @@ export async function exerciseLayout(page, terminal, panel, windowChanges) {
   const remote = panel.getByRole('region', { name: '원격 파일', exact: true })
   await remote
     .getByRole('button', { name: '▸ scroll-fixture', exact: true })
-    .click()
+    .dblclick()
   const list = remote.locator('.file-table')
   await expect(remote.locator('tbody tr')).toHaveCount(100)
   await expect

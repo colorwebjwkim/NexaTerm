@@ -197,7 +197,11 @@ pub async fn reset_sftp(
 ) -> Result<(), String> {
     authorize(&window)?;
     if state.runtime.files.active(&connection_id) > 0 {
-        return Err("전송이 진행 중이어서 SFTP를 재연결할 수 없습니다".into());
+        return Err("전송이 진행 중이어서 파일 연결을 재설정할 수 없습니다".into());
+    }
+    if let Some(ftp) = state.runtime.ftp(&connection_id) {
+        ftp.reset().await;
+        return Ok(());
     }
     state.runtime.files.close(&connection_id).await;
     Ok(())
@@ -268,31 +272,30 @@ pub async fn file_operation(
             .await?;
         let session = files.session(&state.runtime, &connection_id).await?;
         let path = format!("{}/{name}", listing.path.trim_end_matches('/'));
-        let result = match operation.as_str() {
-            "mkdir" => session.create_dir(path).await,
+        match operation.as_str() {
+            "mkdir" => session.create_dir(&path).await,
             "rename" => {
                 let target = format!("{}/{}", listing.path.trim_end_matches('/'), new_name);
-                if session
-                    .try_exists(&target)
-                    .await
-                    .map_err(|_| "원격 대상 확인 실패")?
-                {
+                if session.metadata(&target).await?.is_some() {
                     return Err("대상 이름이 이미 있습니다".into());
                 }
-                session.rename(path, target).await
+                session.rename(&path, &target).await
             }
             "delete" => {
                 let metadata = session
-                    .symlink_metadata(&path)
-                    .await
-                    .map_err(|_| "원격 파일 확인 실패")?;
+                    .metadata(&path)
+                    .await?
+                    .ok_or("원격 파일을 찾을 수 없습니다")?;
                 if metadata.is_dir() && !metadata.is_symlink() {
-                    session.remove_dir(path).await
+                    session.remove_dir(&path).await
                 } else {
-                    session.remove_file(path).await
+                    session.remove_file(&path).await
                 }
             }
             "chmod" => {
+                let sftp::RemoteSession::Sftp(session) = session else {
+                    return Err("FTP는 원격 권한 변경을 지원하지 않습니다".into());
+                };
                 let permissions = mode.ok_or("권한 값이 없습니다")?;
                 if permissions > 0o777 {
                     return Err("권한은 000~777 범위만 허용합니다".into());
@@ -313,10 +316,10 @@ pub async fn file_operation(
                         },
                     )
                     .await
+                    .map_err(|_| "원격 권한 변경 실패: 권한 또는 연결을 확인하세요".into())
             }
-            _ => return Err("지원하지 않는 원격 작업".into()),
-        };
-        result.map_err(|_| "원격 작업 실패: 권한/연결/폴더 내용을 확인하세요".into())
+            _ => Err("지원하지 않는 원격 작업".into()),
+        }
     } else {
         Err("파일 패널 구분 오류".into())
     }

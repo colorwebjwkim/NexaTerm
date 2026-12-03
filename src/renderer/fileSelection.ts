@@ -5,6 +5,12 @@ interface Options {
   change: (names: string[]) => void
   open: (name: string) => void
   up: () => void
+  remove: () => void
+  transfer: {
+    over: (event: PointerEvent, count: number) => boolean
+    clear: () => void
+    drop: (names: string[]) => void
+  }
 }
 
 let nextGridId = 0
@@ -80,6 +86,11 @@ export function fileSelection(node: HTMLElement, initial: Options) {
       return
     }
     if (event.altKey) return
+    if (event.key === 'Delete' && !ctrl && !event.shiftKey) {
+      consume()
+      if (!event.repeat && options.selected.length) options.remove()
+      return
+    }
     if (ctrl && event.key.toLowerCase() === 'a') {
       consume()
       options.change([...options.names])
@@ -167,6 +178,8 @@ export function fileSelection(node: HTMLElement, initial: Options) {
     clientX: number
     clientY: number
     base: string[]
+    transferNames: string[]
+    transferring: boolean
     additive: boolean
     toggle: boolean
     dragging: boolean
@@ -243,17 +256,27 @@ export function fileSelection(node: HTMLElement, initial: Options) {
       event.clientY >= rect.top + node.clientHeight
     )
       return
-    const row = rowAt(target)
-    if (row && !options.names.includes(row.dataset.fileName!)) return
+    const name = rowAt(target)?.dataset.fileName
+    if (name && !options.names.includes(name)) return
     suppressClick = false
     const start = point(event)
+    const additive = event.ctrlKey || event.metaKey || event.shiftKey
+    const base = [...options.selected]
+    let transferNames: string[] = []
+    if (name && !additive && !event.altKey) {
+      transferNames = base.includes(name)
+        ? base.filter((selected) => options.names.includes(selected))
+        : [name]
+    }
     gesture = {
       id: event.pointerId,
       ...start,
       clientX: event.clientX,
       clientY: event.clientY,
-      base: [...options.selected],
-      additive: event.ctrlKey || event.metaKey || event.shiftKey,
+      base,
+      transferNames,
+      transferring: false,
+      additive,
       toggle: event.ctrlKey || event.metaKey,
       dragging: false,
     }
@@ -300,7 +323,7 @@ export function fileSelection(node: HTMLElement, initial: Options) {
     )
   }
   function scroll() {
-    if (!gesture?.dragging) return
+    if (!gesture?.dragging || gesture.transferring) return
     const rect = node.getBoundingClientRect()
     const header =
       node.querySelector('thead')?.getBoundingClientRect().height ?? 0
@@ -325,14 +348,38 @@ export function fileSelection(node: HTMLElement, initial: Options) {
       frame = requestAnimationFrame(scroll)
     }
     event.preventDefault()
+    if (
+      gesture.transferNames.length &&
+      options.transfer.over(event, gesture.transferNames.length)
+    ) {
+      if (!gesture.transferring) {
+        gesture.transferring = true
+        options.change(gesture.base)
+        box.hidden = true
+      }
+    }
+    if (gesture.transferring) return
     paint()
   }
   function end(event?: PointerEvent) {
     if (event && gesture?.id !== event.pointerId) return
+    let dropped: string[] = []
     if (gesture) {
       suppressClick = gesture.dragging
       if (gesture.dragging) {
-        anchor = options.selected[0]
+        if (
+          event?.type === 'pointerup' &&
+          gesture.transferNames.length &&
+          options.transfer.over(event, gesture.transferNames.length)
+        ) {
+          dropped = gesture.transferNames
+          options.change(gesture.base)
+        }
+        if (gesture.transferring || dropped.length) options.transfer.clear()
+        anchor =
+          gesture.transferring || dropped.length
+            ? gesture.base[0]
+            : options.selected[0]
         focusRow(anchor)
         focusGrid()
         // Capture is released below after the gesture has been cleared.
@@ -352,6 +399,13 @@ export function fileSelection(node: HTMLElement, initial: Options) {
       node.releasePointerCapture(pointerId)
     cancelAnimationFrame(frame)
     box.hidden = true
+    if (dropped.length) options.transfer.drop(dropped)
+  }
+  function cancelTransfer(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || !gesture?.transferring) return
+    event.preventDefault()
+    event.stopPropagation()
+    end()
   }
   const blur = () => end()
   node.addEventListener('lostpointercapture', end)
@@ -362,6 +416,7 @@ export function fileSelection(node: HTMLElement, initial: Options) {
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', end)
   window.addEventListener('pointercancel', end)
+  window.addEventListener('keydown', cancelTransfer, true)
   window.addEventListener('blur', blur)
   return {
     update(next: Options) {
@@ -393,6 +448,7 @@ export function fileSelection(node: HTMLElement, initial: Options) {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', end)
       window.removeEventListener('pointercancel', end)
+      window.removeEventListener('keydown', cancelTransfer, true)
       window.removeEventListener('blur', blur)
       node.removeEventListener('lostpointercapture', end)
     },

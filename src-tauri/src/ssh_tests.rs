@@ -397,6 +397,7 @@ async fn terminal_ack_survives_full_input_queue_and_reordering() {
             acknowledged,
             stop,
             ssh: None,
+            ftp: None,
             detached: false,
         },
     );

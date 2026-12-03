@@ -20,20 +20,34 @@ test.beforeAll(async () => {
         import { mount } from 'svelte'
         import SftpPane from '/components/SftpPane.svelte'
         import '/styles/app.css'
+        const params = new URLSearchParams(location.search)
         const entries = [
           {name:'folder', directory:true},
-          {name:'a.txt'}, {name:'blocked', blocked:true},
-          {name:'b.txt'}, {name:'c.txt'}, {name:'.hidden'},
-          ...Array.from({length:40},(_,i)=>({name:'more-'+i+'.txt'}))
+          {name:'a.txt', size:30, modified:200}, {name:'blocked', blocked:true},
+          {name:'b.txt', size:7}, {name:'c.txt', size:20, modified:100000}, {name:'.hidden'},
+          ...Array.from({length:Number(params.get('extra') || 40)},(_,i)=>({name:'more-'+i+'.txt'}))
         ].map(e=>({directory:false,blocked:false,size:100,modified:0,mode:null,...e}))
+        const listings = { local: [...entries], remote: [...entries] }
+        window.deleteCalls = []
+        window.transferCalls = []
         window.__TAURI_INTERNALS__ = { invoke: async (command,args) => {
           if(command==='open_local_location') return {
             root:{token:'test',path:'C:/test'}, listing:{path:'',entries}}
-          if(command==='remote_list' || command==='local_list')
-            return {path:args.path,entries: args.path.endsWith('folder') ? [] : entries}
+          if(command==='remote_list' || command==='local_list') {
+            const side = command === 'remote_list' ? 'remote' : 'local'
+            return {path:args.path,entries: args.path.endsWith('folder') ? [] : listings[side]}
+          }
+          if(command==='file_operation' && args.operation==='delete') {
+            window.deleteCalls.push(args)
+            if(!args.confirmed) throw '삭제 확인이 필요합니다'
+            if(args.side === 'remote' && args.name === 'b.txt') throw '삭제 권한이 없습니다'
+            listings[args.side] = listings[args.side].filter(entry => entry.name !== args.name)
+          }
+          if(command==='enqueue_transfer') window.transferCalls.push(args.spec)
           return null
         }}
-        mount(SftpPane,{target:document.body,props:{connectionId:'test',changed:()=>{}}})
+        const protocol = params.get('protocol') || 'sftp'
+        mount(SftpPane,{target:document.body,props:{connectionId:'test',protocol,changed:()=>{}}})
 `
         },
         configureServer(vite) {
@@ -52,6 +66,354 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
   await server?.close()
 })
+
+test('remote delete confirmation stays compact with 250 selected items', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1320, height: 860 })
+  await page.goto(
+    `http://127.0.0.1:${server.httpServer.address().port}/selection-test?extra=246`,
+  )
+  const remote = page.getByRole('region', { name: '원격 파일', exact: true })
+  await remote.getByRole('checkbox', { name: 'remote 전체 선택' }).check()
+  await remote.getByRole('button', { name: '삭제', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '파일 작업 확인' })
+  const list = dialog.getByRole('list')
+  const apply = dialog.getByRole('button', { name: '확인 후 적용' })
+  await expect(dialog.getByText('선택한 항목 250개')).toBeVisible()
+  await expect(list.getByRole('listitem')).toHaveCount(250)
+  await expect(apply).toBeDisabled()
+
+  for (const viewport of [
+    { width: 1320, height: 860 },
+    { width: 560, height: 360 },
+  ]) {
+    await page.setViewportSize(viewport)
+    const box = await dialog.boundingBox()
+    expect(box.width).toBeLessThanOrEqual(520)
+    expect(box.height).toBeLessThan(Math.min(430, viewport.height))
+    expect(Math.abs(box.x + box.width / 2 - viewport.width / 2)).toBeLessThan(2)
+    expect(Math.abs(box.y + box.height / 2 - viewport.height / 2)).toBeLessThan(
+      2,
+    )
+    await expect(apply).toBeInViewport({ ratio: 1 })
+  }
+  await list.getByRole('listitem').last().scrollIntoViewIfNeeded()
+  expect(await list.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+  expect(await dialog.evaluate((element) => element.scrollTop)).toBe(0)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  expect(await page.evaluate(() => window.deleteCalls)).toEqual([])
+})
+
+for (const protocol of ['ftp', 'sftp']) {
+  test(`${protocol.toUpperCase()} transfers rows dropped onto the opposite list`, async ({
+    page,
+  }) => {
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/selection-test?protocol=${protocol}`,
+    )
+    const local = page.getByRole('region', { name: '로컬 파일', exact: true })
+    const remote = page.getByRole('region', { name: '원격 파일', exact: true })
+    const row = (pane, name) => pane.locator(`tr[data-file-name="${name}"]`)
+    const calls = () => page.evaluate(() => window.transferCalls)
+    const moveTo = async (locator) => {
+      const { x, y, width, height } = await locator.boundingBox()
+      await page.mouse.move(x + width / 2, y + height / 2, { steps: 10 })
+    }
+    const dragTo = async (source, destination) => {
+      await moveTo(source)
+      await page.mouse.down()
+      await moveTo(destination)
+    }
+
+    await page.getByLabel('동일 이름').selectOption('rename')
+    await remote.getByRole('textbox').fill('/incoming')
+    await remote.getByRole('button', { name: '이동', exact: true }).click()
+    await row(local, 'folder').click()
+    await row(local, 'a.txt').click({ modifiers: ['Control'] })
+    await dragTo(row(local, 'a.txt'), row(remote, 'b.txt'))
+    await expect(remote.getByText('2개 업로드', { exact: true })).toBeVisible()
+    expect(await calls()).toEqual([])
+    await page.keyboard.press('Escape')
+    await page.mouse.up()
+    expect(await calls()).toEqual([])
+    await expect(local.locator('tr.selected')).toHaveCount(2)
+
+    await dragTo(row(local, 'a.txt'), row(remote, 'b.txt'))
+    await expect(remote.locator('.drop-target')).toBeVisible()
+    await moveTo(row(local, 'a.txt'))
+    await page.mouse.up()
+    expect(await calls()).toEqual([])
+    await expect(remote.locator('.drop-target')).toHaveCount(0)
+
+    await dragTo(row(local, 'a.txt'), row(remote, 'b.txt'))
+    await page.mouse.up()
+    await expect.poll(calls).toEqual([
+      {
+        connectionId: 'test',
+        direction: 'upload',
+        localRoot: 'test',
+        localDir: '',
+        remoteDir: '/incoming',
+        names: ['folder', 'a.txt'],
+        collision: 'rename',
+      },
+    ])
+    await expect(local.locator('tr.selected')).toHaveCount(2)
+
+    await page.keyboard.down('Control')
+    await dragTo(row(remote, 'a.txt'), row(local, 'c.txt'))
+    await expect(local.locator('.drop-target')).toHaveCount(0)
+    await page.mouse.up()
+    await page.keyboard.up('Control')
+    expect(await calls()).toHaveLength(1)
+    await remote.getByRole('grid').press('Escape')
+
+    await dragTo(row(remote, 'c.txt'), row(local, 'a.txt'))
+    await expect(local.getByText('1개 다운로드', { exact: true })).toBeVisible()
+    await page.mouse.up()
+    await expect.poll(calls).toHaveLength(2)
+    expect((await calls())[1]).toEqual({
+      connectionId: 'test',
+      direction: 'download',
+      localRoot: 'test',
+      localDir: '',
+      remoteDir: '/incoming',
+      names: ['c.txt'],
+      collision: 'rename',
+    })
+    await expect(local.locator('.drop-target')).toHaveCount(0)
+  })
+
+  test(`${protocol.toUpperCase()} deletes a drag selection with confirmation and reports partial failure`, async ({
+    page,
+  }) => {
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/selection-test?protocol=${protocol}`,
+    )
+    const dialog = page.getByRole('dialog', { name: '파일 작업 확인' })
+    const apply = dialog.getByRole('button', { name: '확인 후 적용' })
+    const calls = () =>
+      page.evaluate(() =>
+        window.deleteCalls.map(({ side, name, confirmed }) => [
+          side,
+          name,
+          confirmed,
+        ]),
+      )
+
+    for (const side of ['local', 'remote']) {
+      const pane = page.getByRole('region', {
+        name: side === 'local' ? '로컬 파일' : '원격 파일',
+        exact: true,
+      })
+      const row = (name) => pane.locator(`tr[data-file-name="${name}"]`)
+      const remove = pane.getByRole('button', { name: '삭제', exact: true })
+      const grid = pane.getByRole('grid')
+      await expect(remove).toBeDisabled()
+      await expect(row('a.txt')).toBeVisible()
+      await grid.press('Delete')
+      await expect(dialog).toBeHidden()
+      const first = await row('a.txt').boundingBox()
+      const last = await row('c.txt').boundingBox()
+      await page.mouse.move(first.x + first.width - 20, first.y + 2)
+      await page.mouse.down()
+      await page.mouse.move(
+        last.x + last.width - 50,
+        last.y + last.height - 2,
+        { steps: 8 },
+      )
+      await page.mouse.up()
+      await expect(pane.locator('tr.selected')).toHaveCount(3)
+      await expect(grid).toBeFocused()
+      await page.keyboard.press('Delete')
+      await expect(dialog.getByRole('listitem')).toHaveText([
+        'a.txt',
+        'b.txt',
+        'c.txt',
+      ])
+      await expect(apply).toBeDisabled()
+      if (side === 'local') {
+        await page.keyboard.press('Escape')
+        await expect(dialog).toBeHidden()
+        expect(await calls()).toEqual([])
+        const path = pane.getByRole('textbox')
+        await path.fill('test')
+        await path.press('Home')
+        await page.keyboard.press('Delete')
+        await expect(path).toHaveValue('est')
+        await expect(dialog).toBeHidden()
+        await path.fill('')
+        await remove.click()
+      }
+      await dialog.getByRole('checkbox').check()
+      await apply.click()
+      await expect(dialog).toBeHidden()
+      await expect(row('a.txt')).toHaveCount(0)
+      await expect(row('blocked')).toHaveCount(1)
+      if (side === 'local') {
+        await expect(row('b.txt')).toHaveCount(0)
+        await expect(row('c.txt')).toHaveCount(0)
+        await expect(remove).toBeDisabled()
+      } else {
+        await expect(page.getByRole('alert')).toContainText(
+          '3개 중 1개 삭제. b.txt에서 중단',
+        )
+        await expect(pane.locator('tr.selected')).toHaveCount(2)
+        await expect(remove).toBeEnabled()
+      }
+    }
+    expect(await calls()).toEqual([
+      ['local', 'a.txt', true],
+      ['local', 'b.txt', true],
+      ['local', 'c.txt', true],
+      ['remote', 'a.txt', true],
+      ['remote', 'b.txt', true],
+    ])
+  })
+
+  test(`${protocol.toUpperCase()} resizes file columns independently`, async ({
+    page,
+  }) => {
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/selection-test?protocol=${protocol}`,
+    )
+    const manager = page.getByRole('region', {
+      name: `${protocol.toUpperCase()} 파일 관리자`,
+    })
+    const local = manager.getByRole('region', {
+      name: '로컬 파일',
+      exact: true,
+    })
+    const remote = manager.getByRole('region', {
+      name: '원격 파일',
+      exact: true,
+    })
+    const width = (pane, index) =>
+      pane
+        .locator('th')
+        .nth(index)
+        .evaluate((header) => header.offsetWidth)
+    const drag = async (pane, label, delta) => {
+      const handle = pane.getByRole('button', { name: `${label} 열 너비 조절` })
+      await handle.scrollIntoViewIfNeeded()
+      const { x, y, width, height } = await handle.boundingBox()
+      await page.mouse.move(x + width / 2, y + height / 2)
+      await page.mouse.down()
+      await page.mouse.move(x + width / 2 + delta, y + height / 2, { steps: 6 })
+      await page.mouse.up()
+    }
+
+    await local.getByRole('checkbox', { name: 'local a.txt 선택' }).check()
+    const remoteSize = await width(remote, 2)
+    const localSize = await width(local, 2)
+    await drag(local, '크기', 45)
+    expect(await width(local, 2)).toBe(localSize + 45)
+    expect(await width(remote, 2)).toBe(remoteSize)
+
+    const localModified = await width(local, 3)
+    const remoteModified = await width(remote, 3)
+    await drag(remote, '수정일', -35)
+    expect(await width(remote, 3)).toBe(remoteModified - 35)
+    expect(await width(local, 3)).toBe(localModified)
+
+    const localName = await width(local, 1)
+    await drag(local, '이름', 120)
+    expect(await width(local, 1)).toBe(localName + 120)
+    expect(await width(local, 2)).toBe(localSize + 45)
+    expect(
+      await local
+        .locator('tbody td')
+        .nth(1)
+        .evaluate((cell) => cell.offsetWidth),
+    ).toBe(localName + 120)
+    expect(
+      await local
+        .locator('.file-table')
+        .evaluate((list) => list.scrollWidth > list.clientWidth),
+    ).toBe(true)
+    await expect(
+      local.getByRole('checkbox', { name: 'local a.txt 선택' }),
+    ).toBeChecked()
+    await expect(local.locator('.file-selection-box')).toBeHidden()
+    await expect(manager.locator('th[aria-sort]')).toHaveCount(0)
+
+    const remoteName = await width(remote, 1)
+    await remote
+      .getByRole('button', { name: '이름 열 너비 조절' })
+      .press('ArrowLeft')
+    expect(await width(remote, 1)).toBe(remoteName - 10)
+    await manager.getByRole('button', { name: '새로고침' }).click()
+    await expect(
+      manager.getByRole('button', { name: '새로고침' }),
+    ).toBeEnabled()
+    expect(await width(remote, 1)).toBe(remoteName - 10)
+  })
+
+  test(`${protocol.toUpperCase()} sorts file columns in both directions`, async ({
+    page,
+  }) => {
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/selection-test?protocol=${protocol}`,
+    )
+    const manager = page.getByRole('region', {
+      name: `${protocol.toUpperCase()} 파일 관리자`,
+    })
+    const local = manager.getByRole('region', {
+      name: '로컬 파일',
+      exact: true,
+    })
+    const remote = manager.getByRole('region', {
+      name: '원격 파일',
+      exact: true,
+    })
+    const sample = (pane) =>
+      pane.locator(
+        'tr[data-file-name="folder"], tr[data-file-name="a.txt"], tr[data-file-name="b.txt"], tr[data-file-name="c.txt"]',
+      )
+    const expectOrder = (pane, names) =>
+      expect
+        .poll(() =>
+          sample(pane).evaluateAll((rows) =>
+            rows.map((row) => row.dataset.fileName),
+          ),
+        )
+        .toEqual(['folder', ...names])
+
+    await local.locator('tr[data-file-name="a.txt"]').click()
+    for (const [label, ascending, descending] of [
+      ['이름', ['a.txt', 'b.txt', 'c.txt'], ['c.txt', 'b.txt', 'a.txt']],
+      ['크기', ['b.txt', 'c.txt', 'a.txt'], ['a.txt', 'c.txt', 'b.txt']],
+      ['수정일', ['a.txt', 'c.txt', 'b.txt'], ['c.txt', 'a.txt', 'b.txt']],
+    ]) {
+      const header = local.getByRole('button', { name: label, exact: true })
+      await header.click()
+      await expectOrder(local, ascending)
+      await expect(local.locator('th[aria-sort="ascending"]')).toContainText(
+        label,
+      )
+      await header.press('Enter')
+      await expectOrder(local, descending)
+      await expect(local.locator('th[aria-sort="descending"]')).toContainText(
+        label,
+      )
+    }
+    await expect(
+      local.getByRole('checkbox', { name: 'local a.txt 선택' }),
+    ).toBeChecked()
+    await expectOrder(remote, ['a.txt', 'b.txt', 'c.txt'])
+    await remote.getByRole('button', { name: '크기', exact: true }).click()
+    await expectOrder(remote, ['b.txt', 'c.txt', 'a.txt'])
+    await expectOrder(local, ['c.txt', 'a.txt', 'b.txt'])
+    await manager.getByRole('button', { name: '새로고침' }).click()
+    await expect(
+      manager.getByRole('button', { name: '새로고침' }),
+    ).toBeEnabled()
+    await expectOrder(remote, ['b.txt', 'c.txt', 'a.txt'])
+    await expectOrder(local, ['c.txt', 'a.txt', 'b.txt'])
+  })
+}
 
 test('SFTP rows support Explorer selection in both panels', async ({
   page,

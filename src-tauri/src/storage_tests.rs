@@ -166,11 +166,18 @@ fn connection_type_legacy_and_backup_compatibility() {
     p.validate().unwrap();
     let mut snapshot = Snapshot::default();
     snapshot.profiles.push(p.clone());
+    p.id = uuid::Uuid::new_v4().to_string();
+    p.connection_type = "ftp".into();
+    p.port = 21;
+    p.validate().unwrap();
+    snapshot.profiles.push(p.clone());
     let encoded = backup::encode(&snapshot, "fixture-backup-password", false).unwrap();
     let decoded = backup::decode(&encoded, "fixture-backup-password").unwrap();
     let restored: backup::Backup = serde_json::from_slice(&decoded).unwrap();
     assert_eq!(restored.snapshot.profiles[0].connection_type, "sftp");
-    p.connection_type = "ftp".into();
+    assert_eq!(restored.snapshot.profiles[1].connection_type, "ftp");
+    backup::validate(&restored).unwrap();
+    p.auth_method = "privateKey".into();
     assert!(p.validate().is_err());
 }
 
@@ -231,6 +238,16 @@ fn password_persistence_backup_portability_and_removal() {
             .as_str(),
         secret
     );
+    let mut ftp = edited.clone();
+    ftp.connection_type = "ftp".into();
+    ftp.port = 21;
+    assert!(store.save_profile(ftp.clone(), None, true).is_err());
+    assert_eq!(store.read().unwrap().profiles[0].connection_type, "ssh");
+    store
+        .save_profile(ftp, Some(Zeroizing::new("ftp-fixture-secret".into())), true)
+        .unwrap();
+    assert!(store.save_profile(edited.clone(), None, true).is_err());
+    assert_eq!(store.read().unwrap().profiles[0].connection_type, "ftp");
     store.save_profile(edited, None, false).unwrap();
     assert!(store.read().unwrap().secrets.is_empty());
     store.delete_profile(&p.id).unwrap();

@@ -45,6 +45,7 @@ pub struct SessionControl {
     pub acknowledged: watch::Sender<u64>,
     pub stop: watch::Sender<bool>,
     pub ssh: Option<Arc<client::Handle<Client>>>,
+    pub ftp: Option<Arc<crate::ftp::Session>>,
     pub detached: bool,
 }
 pub struct Approval {
@@ -84,6 +85,9 @@ impl Runtime {
             .get(id)
             .and_then(|s| s.ssh.clone())
             .ok_or("SSH 연결이 준비되지 않았습니다".into())
+    }
+    pub fn ftp(&self, id: &str) -> Option<Arc<crate::ftp::Session>> {
+        self.sessions.lock().ok()?.get(id)?.ftp.clone()
     }
     pub fn detach(&self, id: &str) -> Result<(), String> {
         let mut sessions = self.sessions.lock().map_err(|_| "연결 잠금 오류")?;
@@ -217,6 +221,7 @@ pub fn start(
                 acknowledged,
                 stop,
                 ssh: None,
+                ftp: None,
                 detached: false,
             },
         );
@@ -225,15 +230,21 @@ pub fn start(
     tauri::async_runtime::spawn(async move {
         let _ = events.send(Event::State {
             state: "connecting".into(),
-            message: if profile.connection_type == "sftp" {
-                "SFTP 연결 중"
-            } else {
-                "SSH 연결 중"
+            message: match profile.connection_type.as_str() {
+                "ftp" => "FTP 연결 중",
+                "sftp" => "SFTP 연결 중",
+                _ => "SSH 연결 중",
             }
             .into(),
         });
         let result = tokio::select! {
-            result=run(store,runtime.clone(),profile,password,events.clone(),connection_id.clone(),(receiver,acknowledgements)) => result,
+            result=async {
+                if profile.connection_type == "ftp" {
+                    run_ftp(&runtime, &connection_id, profile, password, &events, receiver).await
+                } else {
+                    run(store,runtime.clone(),profile,password,events.clone(),connection_id.clone(),(receiver,acknowledgements)).await
+                }
+            } => result,
             _=cancelled.changed() => Ok(())
         };
         runtime.close(&connection_id);
@@ -251,6 +262,39 @@ pub fn start(
         });
     });
     Ok(id)
+}
+
+async fn run_ftp(
+    runtime: &Runtime,
+    id: &str,
+    profile: Profile,
+    password: Zeroizing<String>,
+    events: &Channel<Event>,
+    mut controls: mpsc::Receiver<Control>,
+) -> Result<(), String> {
+    let ftp = match crate::ftp::Session::connect(profile, password).await {
+        Ok(ftp) => Arc::new(ftp),
+        Err(crate::ftp::ConnectError::AuthenticationRejected) => {
+            let _ = events.send(Event::AuthenticationRejected);
+            return Err("FTP 인증 거부: 계정과 비밀번호를 확인하세요".into());
+        }
+        Err(crate::ftp::ConnectError::Unavailable) => {
+            return Err("FTP 연결 실패: 호스트, 포트 또는 서버 설정을 확인하세요".into());
+        }
+    };
+    runtime
+        .sessions
+        .lock()
+        .map_err(|_| "연결 잠금 오류")?
+        .get_mut(id)
+        .ok_or("연결이 종료되었습니다")?
+        .ftp = Some(ftp);
+    let _ = events.send(Event::State {
+        state: "connected".into(),
+        message: "FTP 연결됨".into(),
+    });
+    while controls.recv().await.is_some() {}
+    Ok(())
 }
 async fn await_success(channel: &mut russh::Channel<client::Msg>) -> Result<(), String> {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -385,7 +429,7 @@ async fn run(
         control.ssh = Some(session.clone());
     }
     if profile.connection_type == "sftp" {
-        runtime.files.session(&runtime, &id).await?;
+        runtime.files.sftp_session(&runtime, &id).await?;
         let _ = events.send(Event::State {
             state: "connected".into(),
             message: "SFTP 연결됨".into(),

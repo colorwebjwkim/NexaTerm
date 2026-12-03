@@ -30,7 +30,7 @@
     state: string
     message: string
     filesOpen: boolean
-    connectionType: 'ssh' | 'sftp'
+    connectionType: Profile['connectionType']
   }
   type HostKey = Extract<SessionEvent, { kind: 'hostKey' }> & { tabId: string }
   let view = $state<AppView>({
@@ -370,6 +370,18 @@
       hostKeyAlgorithm: 'ssh-rsa',
     }
   }
+  function changeConnectionType(type: Profile['connectionType']) {
+    const wasFtp = editing.connectionType === 'ftp'
+    const isFtp = type === 'ftp'
+    if (wasFtp !== isFtp) {
+      if (editing.port === (wasFtp ? 21 : 22)) editing.port = isFtp ? 21 : 22
+      editing.secretRef = null
+      saveSecret = false
+      password = ''
+    }
+    editing.connectionType = type
+    if (isFtp) editing.authMethod = 'password'
+  }
   function fail(value: unknown) {
     error = String(value)
   }
@@ -483,6 +495,10 @@
   ) {
     const id = tabId || crypto.randomUUID(),
       count = tabs.filter((t) => t.profileId === profile.id).length + 1
+    const filesLabel =
+      profile.connectionType === 'ssh'
+        ? ''
+        : ` · ${profile.connectionType.toUpperCase()}`
     const existing = tabs.find((tab) => tab.id === id)
     if (tabId && !existing) return
     if (existing) {
@@ -503,7 +519,7 @@
         id,
         connectionId: '',
         profileId: profile.id,
-        title: `${profile.name}${profile.connectionType === 'sftp' ? ' · SFTP' : ''} #${count}`,
+        title: `${profile.name}${filesLabel} #${count}`,
         state: 'connecting',
         message: '연결 준비 중',
         filesOpen: false,
@@ -514,6 +530,7 @@
     dialog = null
     const attempt = crypto.randomUUID()
     const current = tabs.find((tab) => tab.id === id)!
+    current.connectionType = profile.connectionType
     current.attempt = attempt
     try {
       const cid = await api.connect(profile.id, supplied, (event) => {
@@ -746,6 +763,7 @@
       if (!e.repeat) void getCurrentWindow().close().catch(fail)
       return
     }
+    if (e.target instanceof Element && e.target.closest('dialog:modal')) return
     if (closingTab) {
       if (e.key === 'Escape' && !closingBusy) closingTab = null
       return
@@ -754,7 +772,7 @@
       e.key === 'F9' &&
       active &&
       active.state === 'connected' &&
-      active.connectionType !== 'sftp' &&
+      active.connectionType === 'ssh' &&
       !dialog &&
       !hostKey
     ) {
@@ -898,7 +916,7 @@
                     stroke-linecap="round"
                     stroke-linejoin="round"
                   >
-                    {#if profile.connectionType === 'sftp'}<path
+                    {#if profile.connectionType !== 'ssh'}<path
                         d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"
                       />{:else}<rect
                         x="3"
@@ -1031,7 +1049,7 @@
         >
           <div class="session-toolbar">
             <span>{tab.message}</span><span class="spacer"
-            ></span>{#if tab.connectionType !== 'sftp'}<button
+            ></span>{#if tab.connectionType === 'ssh'}<button
                 disabled={tab.state !== 'connected'}
                 onclick={() => (tab.filesOpen = !tab.filesOpen)}
                 >{tab.filesOpen ? '파일 닫기' : '파일 열기 (SFTP)'}</button
@@ -1044,12 +1062,13 @@
                 >재접속 (Enter)</button
               >{/if}
           </div>
-          {#if tab.connectionType === 'sftp'}
+          {#if tab.connectionType !== 'ssh'}
             {#if tab.connectionId && tab.state === 'connected'}<div
                 class="sftp-only"
               >
                 <SftpPane
                   connectionId={tab.connectionId}
+                  protocol={tab.connectionType}
                   revision={jobs.filter(
                     (job) =>
                       job.connectionId === tab.connectionId &&
@@ -1096,7 +1115,7 @@
       >활성 연결 {tabs.filter((t) => t.state === 'connected').length} · 프로필 {view
         .profiles.length}</span
     >
-    {#if active?.connectionType !== 'sftp'}<div
+    {#if !active || active.connectionType === 'ssh'}<div
         class="font-controls"
         role="group"
         aria-label="콘솔 글꼴 크기"
@@ -1193,9 +1212,7 @@
                       ? '키보드 단축키'
                       : dialog === 'about'
                         ? 'NexaTerm 정보'
-                        : connectProfile?.connectionType === 'sftp'
-                          ? 'SFTP 접속'
-                          : 'SSH 접속'}
+                        : `${(connectProfile?.connectionType ?? 'ssh').toUpperCase()} 접속`}
           </h2>
           <button aria-label="닫기" disabled={busy} onclick={closeDialog}
             >×</button
@@ -1306,35 +1323,46 @@
               >
             </div>
             <label
-              >접속 방식<select bind:value={editing.connectionType}
+              >접속 방식<select
+                value={editing.connectionType}
+                onchange={(event) =>
+                  changeConnectionType(
+                    event.currentTarget.value as Profile['connectionType'],
+                  )}
                 ><option value="ssh">SSH</option><option value="sftp"
                   >SFTP 전용</option
-                ></select
+                ><option value="ftp">FTP (암호화 없음)</option></select
               ></label
-            ><label
-              >호스트키 알고리즘<select bind:value={editing.hostKeyAlgorithm}>
-                <option value="ssh-rsa">ssh-rsa 우선 (기본 · 호환 모드)</option>
-                <option value="auto">자동 (라이브러리 기본 순서)</option>
-                <option value="rsa-sha2-512">rsa-sha2-512</option>
-                <option value="rsa-sha2-256">rsa-sha2-256</option>
-                <option value="ssh-ed25519">ssh-ed25519</option>
-                <option value="ecdsa-sha2-nistp256">ECDSA nistp256</option>
-                <option value="ecdsa-sha2-nistp384">ECDSA nistp384</option>
-                <option value="ecdsa-sha2-nistp521">ECDSA nistp521</option>
-              </select></label
-            >
-            <p class="form-help">
-              ssh-rsa는 구형 SHA-1 서명을 사용합니다. 우선 협상이 불가능하면
-              다른 지원 알고리즘을 사용하며, 개별 알고리즘 선택 시 해당 방식만
-              허용합니다.
-            </p>
-            <label
-              >인증 방식<select bind:value={editing.authMethod}
-                ><option value="password">비밀번호</option><option
-                  value="privateKey">개인키 파일</option
-                ></select
-              ></label
-            >
+            >{#if editing.connectionType === 'ftp'}
+              <p class="form-help">
+                FTP는 사용자명, 비밀번호와 파일 내용을 평문으로 전송합니다.
+              </p>
+            {:else}<label
+                >호스트키 알고리즘<select bind:value={editing.hostKeyAlgorithm}>
+                  <option value="ssh-rsa"
+                    >ssh-rsa 우선 (기본 · 호환 모드)</option
+                  >
+                  <option value="auto">자동 (라이브러리 기본 순서)</option>
+                  <option value="rsa-sha2-512">rsa-sha2-512</option>
+                  <option value="rsa-sha2-256">rsa-sha2-256</option>
+                  <option value="ssh-ed25519">ssh-ed25519</option>
+                  <option value="ecdsa-sha2-nistp256">ECDSA nistp256</option>
+                  <option value="ecdsa-sha2-nistp384">ECDSA nistp384</option>
+                  <option value="ecdsa-sha2-nistp521">ECDSA nistp521</option>
+                </select></label
+              >
+              <p class="form-help">
+                ssh-rsa는 구형 SHA-1 서명을 사용합니다. 우선 협상이 불가능하면
+                다른 지원 알고리즘을 사용하며, 개별 알고리즘 선택 시 해당 방식만
+                허용합니다.
+              </p>
+              <label
+                >인증 방식<select bind:value={editing.authMethod}
+                  ><option value="password">비밀번호</option><option
+                    value="privateKey">개인키 파일</option
+                  ></select
+                ></label
+              >{/if}
             {#if editing.authMethod === 'privateKey'}<label
                 >개인키 경로
                 <div class="form-row">
@@ -1413,6 +1441,11 @@
             }}
           >
             <p>{connectProfile?.username}@{connectProfile?.host}</p>
+            {#if connectProfile?.connectionType === 'ftp'}
+              <p class="form-help">
+                FTP는 사용자명, 비밀번호와 파일 내용을 평문으로 전송합니다.
+              </p>
+            {/if}
             <label
               >{connectProfile?.authMethod === 'privateKey'
                 ? '개인키 passphrase (없으면 비워 두세요)'

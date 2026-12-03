@@ -117,8 +117,11 @@ impl Profile {
         {
             return Err("호스트키 알고리즘이 올바르지 않습니다".into());
         }
-        if !["ssh", "sftp"].contains(&self.connection_type.as_str()) {
+        if !["ssh", "sftp", "ftp"].contains(&self.connection_type.as_str()) {
             return Err("접속 방식이 올바르지 않습니다".into());
+        }
+        if self.connection_type == "ftp" && self.auth_method != "password" {
+            return Err("FTP는 비밀번호 인증만 지원합니다".into());
         }
         if uuid::Uuid::parse_str(&self.id).is_err()
             || self.name.trim().is_empty()

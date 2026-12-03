@@ -1,8 +1,8 @@
 {
   "name": "nexaterm",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
-  "description": "통합 원격 터미널 및 SFTP 클라이언트",
+  "description": "통합 원격 터미널 및 SFTP·FTP 클라이언트",
   "author": "NexaTerm",
   "packageManager": "pnpm@11.25.0",
   "engines": {

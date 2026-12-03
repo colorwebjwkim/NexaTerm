@@ -289,6 +289,9 @@ pub async fn connect_session(
         if secret.len() > 16384 {
             return Err("비밀번호 크기 제한".into());
         }
+        if profile.connection_type == "ftp" && secret.chars().any(char::is_control) {
+            return Err("FTP 비밀번호에는 제어 문자를 사용할 수 없습니다".into());
+        }
         Ok((profile, secret))
     })
     .await?;

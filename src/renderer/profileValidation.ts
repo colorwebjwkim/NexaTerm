@@ -51,8 +51,15 @@ export function validateProfile(
   if (
     saveSecret &&
     !password &&
-    !(savedProfile?.secretRef && savedProfile.authMethod === profile.authMethod)
+    !(
+      savedProfile?.secretRef &&
+      savedProfile.authMethod === profile.authMethod &&
+      (savedProfile.connectionType === 'ftp') ===
+        (profile.connectionType === 'ftp')
+    )
   )
     errors.password = '저장할 비밀번호 또는 passphrase를 입력하세요.'
+  else if (profile.connectionType === 'ftp' && /\p{Cc}/u.test(password))
+    errors.password = 'FTP 비밀번호에는 제어 문자를 사용할 수 없습니다.'
   return errors
 }

@@ -87,7 +87,11 @@ impl Store {
                 } else {
                     profile.secret_ref = old
                         .as_ref()
-                        .filter(|p| p.auth_method == profile.auth_method)
+                        .filter(|p| {
+                            p.auth_method == profile.auth_method
+                                && (p.connection_type == "ftp")
+                                    == (profile.connection_type == "ftp")
+                        })
                         .and_then(|p| p.secret_ref.clone());
                     if profile.secret_ref.is_none() {
                         return Err("저장할 비밀번호 또는 passphrase를 입력하세요".into());

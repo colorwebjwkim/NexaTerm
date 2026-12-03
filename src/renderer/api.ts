@@ -11,7 +11,7 @@ export interface Profile {
   authMethod: 'password' | 'privateKey'
   keyPath: string
   secretRef: string | null
-  connectionType: 'ssh' | 'sftp'
+  connectionType: 'ssh' | 'sftp' | 'ftp'
   hostKeyAlgorithm: string
 }
 export interface Settings {
